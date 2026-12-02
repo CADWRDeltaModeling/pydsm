@@ -1,3 +1,4 @@
+import os
 from pydsm.analysis import postpro
 import pytest
 import numpy as np
@@ -24,6 +25,25 @@ def test_postprocessor():
     assert p2.df.index[0] == pd.to_datetime("03OCT2016 0000")
     assert p2.df.index[-1] == pd.to_datetime("05OCT2016 0000")
     # assert_frame_equal(p.df, p2.df,check_names=False, check_column_type=False, check_like=False)
+
+
+def test_get_cache_dir_is_absolute_and_beside_dss(tmp_path, monkeypatch):
+    # A long relative DSS path must not leak into the cache dir: diskcache joins it with the cwd,
+    # which can exceed Windows' MAX_PATH even though the normalized path is short.
+    monkeypatch.chdir(tmp_path)
+    cache_dir = postpro.get_cache_dir("../../out/run.dss")
+    assert os.path.isabs(cache_dir)
+    assert cache_dir == os.path.abspath("../../out/.cache-postpro-run.dss")
+
+
+def test_get_cache_dir_override_keeps_same_named_files_apart(tmp_path, monkeypatch):
+    monkeypatch.setenv(postpro.CACHE_DIR_ENV_VAR, str(tmp_path / "cache"))
+    a = postpro.get_cache_dir(str(tmp_path / "study_a" / "hist.dss"))
+    b = postpro.get_cache_dir(str(tmp_path / "study_b" / "hist.dss"))
+    assert a != b
+    assert os.path.dirname(a) == os.path.dirname(b) == str(tmp_path / "cache")
+    assert os.path.basename(a).startswith(".cache-postpro-hist.dss-")
+    assert a == postpro.get_cache_dir(str(tmp_path / "study_a" / "hist.dss"))
 
 
 # ---------------------------------------------------------------------------

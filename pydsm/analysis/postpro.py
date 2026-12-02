@@ -6,8 +6,11 @@ This module is to postprocess data for use in visualization and in calculating m
 import click
 import collections
 import contextlib
+import hashlib
 import logging
 import sys
+import tempfile
+import time
 
 import numpy as np
 import pandas as pd
@@ -110,8 +113,25 @@ def get_filename(fname):
     return os.path.basename(os.path.normpath(fname))
 
 
+#: When set, post-processing caches live under this folder instead of next to each DSS file.
+#: Use a local disk: SQLite (diskcache) is very slow on network shares and unsafe with several writers.
+CACHE_DIR_ENV_VAR = "PYDSM_POSTPRO_CACHE_DIR"
+
+
 def get_cache_dir(fname):
-    return os.path.join(get_dirname(fname), ".cache-postpro-" + get_filename(fname))
+    # Absolute so a long relative DSS path (e.g. "../../../../../study/.../x.dss") cannot push
+    # diskcache's value-file paths past Windows' MAX_PATH once joined with the cwd.
+    root = os.environ.get(CACHE_DIR_ENV_VAR)
+    if root:
+        # Hash of the full path keeps same-named files from different studies apart.
+        tag = hashlib.md5(os.path.normcase(os.path.abspath(fname)).encode("utf-8")).hexdigest()[:10]
+        return os.path.join(
+            os.path.abspath(os.path.expanduser(root)),
+            ".cache-postpro-%s-%s" % (get_filename(fname), tag),
+        )
+    return os.path.abspath(
+        os.path.join(get_dirname(fname), ".cache-postpro-" + get_filename(fname))
+    )
 
 
 # ------------ METRICS CALCULATOR FUNCTIONS ---------#
@@ -160,6 +180,52 @@ class PostProCache:
         if key in self.cache:
             df, units, ptype = self.cache[key]
         return df, units, ptype
+
+
+@contextlib.contextmanager
+def dss_read_lock(dssfile, poll=0.05):
+    """Serialize DSS reads of one file across processes.
+
+    The HEC-DSS library is not safe for several processes reading the same file at once: it
+    fails with "ZGTREC Error Code 30" and aborts the whole process. Hold this lock around reads
+    so parallel plot workers can still do everything else (filtering, plotting) concurrently.
+    The lock lives in the local temp folder and is released by the OS if a process dies.
+    """
+    tag = hashlib.md5(os.path.normcase(os.path.abspath(dssfile)).encode("utf-8")).hexdigest()[:12]
+    fd = os.open(os.path.join(tempfile.gettempdir(), "pydsm-dss-%s.lock" % tag), os.O_RDWR | os.O_CREAT)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            def try_lock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def unlock():
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+        else:
+            import fcntl
+
+            def try_lock():
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def unlock():
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+        while True:
+            try:
+                try_lock()
+                break
+            except OSError:
+                time.sleep(poll)
+        try:
+            yield
+        finally:
+            unlock()
+    finally:
+        os.close(fd)
 
 
 class PostProcessor:
@@ -233,6 +299,10 @@ class PostProcessor:
         return parts[i]
 
     def _read_ts(self):
+        with dss_read_lock(self.study.dssfile):
+            return self._read_ts_unlocked()
+
+    def _read_ts_unlocked(self):
         """
         Reads data from DSS, and returns a time series dataframe.
         Sometimes we need to subtract two flow time series. For example, cross-delta flow=RSAC128-RSAC123 and SDC-GES. \

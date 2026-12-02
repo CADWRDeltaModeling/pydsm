@@ -71,6 +71,40 @@ def periods_per_window(moving_window_size: str, period_str: str) -> int:
     )
 
 
+def _centred_extremes(df, kind, moving_window_size):
+    """Points that are the extreme of the whole `moving_window_size` window centred on them.
+
+    Equivalent to ``df.rolling(window).apply(lmax/lmin)`` shifted back to the centre, but uses
+    O(N) rolling max/min instead of a Python callback per point. Matches ``argmax``/``argmin``
+    semantics: on a tie the *first* occurrence wins, and windows containing NaN yield nothing.
+    """
+    if df.shape[1] != 1:
+        raise ValueError("expected a single column time series, got %d columns" % df.shape[1])
+    is_max = kind == "max"
+    s = df.iloc[:, 0]
+    periods = periods_per_window(moving_window_size, df.index.freqstr)
+    # The original only ever matches an index equal to len/2, which cannot happen for odd windows
+    if periods < 2 or periods % 2 or len(s) < periods:
+        return pd.DataFrame({kind: s.iloc[:0]})
+    before = periods // 2  # points before the centre inside the window
+    after = periods - before - 1  # points after the centre inside the window
+
+    def side(shifted, n):
+        r = shifted.rolling(n, min_periods=n)
+        return r.max() if is_max else r.min()
+
+    left = side(s.shift(1), before)
+    if is_max:
+        keep = s > left  # strictly: an earlier equal value would have been argmax
+        if after:
+            keep &= s >= side(s.shift(-after), after)
+    else:
+        keep = s < left
+        if after:
+            keep &= s <= side(s.shift(-after), after)
+    return pd.DataFrame({kind: s[keep]})
+
+
 def tidal_highs(df, moving_window_size="7h"):
     """Tidal highs (could be upto two highs in a 25 hr period)
 
@@ -84,13 +118,7 @@ def tidal_highs(df, moving_window_size="7h"):
 
         DataFrame: an irregular time series with highs at resolution of df.index
     """
-    period_str = df.index.freqstr
-    periods = periods_per_window(moving_window_size, period_str)
-    dfmax = df.rolling(moving_window_size, min_periods=periods).apply(lmax, raw=True)
-    dfmax = dfmax.shift(periods=-(periods // 2 - 1))
-    dfmax = dfmax.dropna()
-    dfmax.columns = ["max"]
-    return dfmax
+    return _centred_extremes(df, "max", moving_window_size)
 
 
 def tidal_lows(df, moving_window_size="7h"):
@@ -106,13 +134,7 @@ def tidal_lows(df, moving_window_size="7h"):
 
         DataFrame: an irregular time series with lows at resolution of df.index
     """
-    period_str = df.index.freqstr
-    periods = periods_per_window(moving_window_size, period_str)
-    dfmin = df.rolling(moving_window_size, min_periods=periods).apply(lmin, raw=True)
-    dfmin = dfmin.shift(periods=-(periods // 2 - 1))
-    dfmin = dfmin.dropna()
-    dfmin.columns = ["min"]
-    return dfmin
+    return _centred_extremes(df, "min", moving_window_size)
 
 
 def get_tidal_hl(
